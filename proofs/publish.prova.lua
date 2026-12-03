@@ -36,6 +36,21 @@ case "$1" in
     [ "$symbols" = yes ] && : > "$out/$name.$version.symbols.nupkg"
     echo "Successfully created package '$out/$name.$version.nupkg'."
     exit 0 ;;
+  package)
+    # dotnet package search ID --exact-match ... --format json: FAKE_FEED_HAS lists id@version
+    # pairs the feed holds; FAKE_SEARCH_FAIL makes the search itself fail.
+    [ "$2" = search ] || exit 2
+    [ -n "${FAKE_SEARCH_FAIL:-}" ] && { echo "error: unable to load the service index"; exit 1; }
+    id="$3"
+    echo '{ "version": 2, "problems": [], "searchResult": [ { "sourceName": "feed", "packages": ['
+    sep=""
+    for pair in ${FAKE_FEED_HAS:-}; do
+      [ "${pair%@*}" = "$id" ] || continue
+      printf '%s{ "id": "%s", "version": "%s" }' "$sep" "${pair%@*}" "${pair#*@}"
+      sep=", "
+    done
+    echo '] } ] }'
+    exit 0 ;;
   nuget)
     [ "$2" = push ] || exit 2
     file="$3"; source=""; skip=no
@@ -74,8 +89,10 @@ local function lines(s)
 end
 
 -- A scratch solution. projects: list of { name, packable = bool, built = bool, dir = "src" }.
-local function world(t, projects)
-  local root = t:tempdir("world")
+-- label: a second world in the same proof needs its own (t:tempdir returns one directory per
+-- label per test).
+local function world(t, projects, label)
+  local root = t:tempdir(label or "world")
   local w = { root = root, sln = root .. "/sln", bin = root .. "/bin", calls_file = root .. "/calls" }
   fs.mkdir(w.sln)
   fs.mkdir(w.bin)
@@ -297,6 +314,49 @@ prova.test("a failed push fails the run, even with skip-duplicate on, and a 403 
     t:expect(r.out["skipped-packages"], mode .. ": a failure is not a skip"):equals("")
     t:expect(r.log, mode):contains("Failed to publish Acme.1.0.0.nupkg@broken")
   end
+end)
+
+prova.test("a 403 is a duplicate only when the feed holds that exact version", {
+  covers = { D .. "forbidden-checked-by-value" },
+}, function(t)
+  local w = world(t, { { name = "Acme.Client" } })
+  local base = { FAKE_PUSH = "forbidden", INPUT_PACKAGE_VERSION = "1.2.3" }
+  local function with(extra)
+    local e = {}
+    for k, v in pairs(base) do e[k] = v end
+    for k, v in pairs(extra) do e[k] = v end
+    return w.publish(e)
+  end
+
+  -- The feed holds Acme.Client 1.2.3: the refusal was a duplicate.
+  local dup = with({ FAKE_FEED_HAS = "Acme.Client@1.2.3" })
+  t:expect(dup.code, dup.log):equals(0)
+  t:expect(dup.out["skipped-packages"]):equals("Acme.Client.1.2.3.nupkg")
+  local search = calls_of(dup, "package search")[1]
+  t:expect(search):contains("package search Acme.Client --exact-match")
+
+  -- It holds another version, or nothing: the refusal was a refusal.
+  for _, has in ipairs({ "Acme.Client@1.2.2 Acme@1.2.3", "" }) do
+    local r = with({ FAKE_FEED_HAS = has })
+    t:expect(r.code, "feed has [" .. has .. "]"):equals(1)
+    t:expect(r.out["skipped-packages"]):equals("")
+  end
+
+  -- The feed can't be asked: fail closed.
+  local blind = with({ FAKE_FEED_HAS = "Acme.Client@1.2.3", FAKE_SEARCH_FAIL = "1" })
+  t:expect(blind.code):equals(1)
+
+  -- An id part that starts with a digit is still the id: Acme.2D at 1.2.3, not Acme at 2D.1.2.3.
+  local w2 = world(t, { { name = "Acme.2D" } }, "digits")
+  local digits = w2.publish({ FAKE_PUSH = "forbidden", INPUT_PACKAGE_VERSION = "1.2.3",
+    FAKE_FEED_HAS = "Acme.2D@1.2.3" })
+  t:expect(digits.code, digits.log):equals(0)
+  t:expect(calls_of(digits, "package search")[1]):contains("package search Acme.2D --exact-match")
+
+  -- With skip-duplicate off, a 403 is never second-guessed.
+  local strict = with({ FAKE_FEED_HAS = "Acme.Client@1.2.3", INPUT_SKIP_DUPLICATE = "false" })
+  t:expect(strict.code):equals(1)
+  t:expect(#calls_of(strict, "package search")):equals(0)
 end)
 
 prova.test("a version the feed already holds is skipped, not published, and not a failure", {

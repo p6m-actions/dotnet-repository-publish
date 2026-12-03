@@ -108,6 +108,34 @@ is_duplicate() {
   grep -qiE "already exists|already contains|Conflict" <<< "$1"
 }
 
+# A feed that refuses a push with 403 may be saying "you can't overwrite that version":
+# Artifactory answers a duplicate that way when the publisher lacks overwrite permission, where
+# NuGet's --skip-duplicate only recognizes 409. A 403 alone can't tell a duplicate from a refusal,
+# so the action asks the feed: if it holds exactly this package's id and version, the push was a
+# duplicate. If it doesn't, or the feed can't be asked, the push failed.
+feed_holds() {
+  local file="$1" source="$2" base id version search out rest
+  base=$(basename "$file" .nupkg)
+  # NAME.VERSION: the version starts at the first dot-separated part that begins a semver, so
+  # Acme.Client.1.2.3 is Acme.Client at 1.2.3, and Acme.1.2.3.4 is Acme at 1.2.3.4.
+  id=""
+  rest="$base"
+  while [[ "$rest" == *.* ]]; do
+    id="${id:+$id.}${rest%%.*}"
+    rest="${rest#*.}"
+    if [[ "$rest" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+      version="$rest"
+      break
+    fi
+  done
+  [ -n "${version:-}" ] || return 1
+
+  search=(dotnet package search "$id" --exact-match --prerelease --format json)
+  [ -n "$source" ] && search+=(--source "$source")
+  out=$("${search[@]}" 2>&1) || return 1
+  grep -qiF "\"id\": \"$id\"" <<< "$out" && grep -qF "\"version\": \"$version\"" <<< "$out"
+}
+
 # Pushes one package to one source ("" = every configured source) and records the outcome.
 push() {
   local file="$1" source="$2"
@@ -131,7 +159,11 @@ push() {
   redact "$out"
   echo
 
-  if [ "$code" -ne 0 ]; then
+  if [ "$code" -ne 0 ] && [ "$skip_duplicate" = "true" ] && grep -q "403" <<< "$out" \
+      && feed_holds "$file" "$source"; then
+    log "⚠ $label was refused (403), and the feed already holds that version (skipped)"
+    skipped="${skipped}${label},"
+  elif [ "$code" -ne 0 ]; then
     log "✗ Failed to publish $label (exit $code)"
     failed="${failed}${label},"
   elif [ "$skip_duplicate" = "true" ] && is_duplicate "$out"; then

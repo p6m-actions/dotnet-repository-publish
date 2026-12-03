@@ -218,10 +218,13 @@ Or use a `Directory.Build.props` file in your solution root:
 - A push succeeds when `dotnet nuget push` exits 0.
 - With `skip-duplicate` on, NuGet exits 0 when the feed already holds the version. The action lists
   that package in `skipped-packages`, and the run still succeeds.
-- Any push that exits non-zero fails the run, including a `403 Forbidden`. The action finishes the
-  remaining pushes first, so the log shows every outcome.
-- A feed that answers a duplicate with `403` instead of `409 Conflict` (for example, Artifactory
-  without overwrite permission) fails the run. Publish a new version, or grant the permission.
+- Any push that exits non-zero fails the run. The action finishes the remaining pushes first, so
+  the log shows every outcome.
+- Artifactory answers a duplicate with `403 Forbidden` when the publisher can't overwrite, so a
+  re-run of a job that already published gets a `403`. With `skip-duplicate` on, the action then
+  asks the feed (`dotnet package search --exact-match`, .NET SDK 8.0.200 or later) whether it holds
+  that exact version. If it does, the package is skipped; if not, or the feed can't be asked, the
+  run fails.
 - The API key never appears in the log. The action registers it as a mask, and redacts it from every
   command and every push output it prints.
 

@@ -61,18 +61,24 @@ source.
 <!-- claim: failed-push-fails -->
 A push is judged by the exit code of `dotnet nuget push`. When it exits non-zero, the package is
 recorded as failed, the action carries on with the remaining pushes, and the run fails at the end.
-A `403 Forbidden` is a failure like any other.
+The one exception is a `403` that the feed confirms is a duplicate, below.
 
 Before this rule, a push that failed while `skip-duplicate` was `true` (the default) was logged as
-"skipped", and the run succeeded with nothing published. A `403` counted as success.
+"skipped", and the run succeeded with nothing published. Every `403` counted as success.
 
 <!-- claim: duplicate-skipped -->
 When `skip-duplicate` is `true`, the action passes `--skip-duplicate`, and NuGet exits 0 when the
 feed already holds the version. A push that exits 0 and reports that the package already exists is
 listed in `skipped-packages`, not `published-packages`, and doesn't fail the run.
 
-A feed that answers a duplicate with `403` rather than `409 Conflict` (for example, Artifactory
-without overwrite permission) now fails the run. Publish a new version, or grant the permission.
+<!-- claim: forbidden-checked-by-value -->
+Some feeds answer a duplicate with `403 Forbidden` rather than `409 Conflict`: Artifactory does when
+the publisher lacks overwrite permission, so re-running a job that already published gets a `403`.
+A `403` alone can't tell a duplicate from a refusal, so when `skip-duplicate` is `true` and a push
+is refused with `403`, the action asks the feed with `dotnet package search ID --exact-match`. If the
+feed holds exactly that package id and version, the package is listed in `skipped-packages`. If it
+doesn't, or the search fails, the push failed. With `skip-duplicate` set to `false`, a `403` is
+always a failure. The search needs .NET SDK 8.0.200 or later.
 
 <!-- claim: key-never-logged -->
 The API key never appears in the action's log: not in the commands it logs for a dry run, and not
