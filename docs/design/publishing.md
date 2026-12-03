@@ -1,0 +1,93 @@
+# Publishing
+
+This document describes how `dotnet-repository-publish` chooses projects, packs them, pushes the
+packages to NuGet sources, and decides whether the run succeeded. Authenticating to the sources is
+[`dotnet-repository-login`](https://github.com/p6m-actions/dotnet-repository-login)'s job.
+
+Each normative statement carries a `<!-- claim: id -->` anchor, discharged by the proofs in
+`proofs/publish.prova.lua`. The proofs run `scripts/publish.sh` against a fake `dotnet` that
+records every command and answers as the real CLI does.
+
+## Which projects
+
+<!-- claim: named-projects -->
+When `projects` names project files, one per line, the action publishes exactly those. A named file
+that doesn't exist is logged as a warning and left out. Blank lines and lines starting with `#` are
+ignored.
+
+<!-- claim: discovers-packable -->
+When `projects` is empty, the action publishes every `.csproj` under `solution-path` that sets
+`IsPackable` to `true` or declares a `PackageId`.
+
+<!-- claim: falls-back-to-non-test -->
+When no project under `solution-path` is explicitly packable, the action publishes every project
+whose path doesn't mark it as a test project (`.Test`, `.Tests`, `.IntegrationTest`, `.UnitTest`,
+`.PerformanceTest`).
+
+<!-- claim: nothing-to-publish-fails -->
+When no project is left to publish, the run fails.
+
+<!-- claim: unbuilt-project-fails -->
+The action packs with `--no-build`, so each project must already be built in `configuration`. A
+project without a `bin/CONFIGURATION` directory is recorded as a failure: the action carries on with
+the other projects, and the run fails at the end.
+
+## Packing
+
+<!-- claim: pack-arguments -->
+Each project is packed with `dotnet pack` in `configuration`, with `--no-build` and `verbosity`.
+When `package-version` is set, it's passed as both `PackageVersion` and `Version`. When
+`include-symbols` is `true`, symbols and sources are packed too.
+
+<!-- claim: own-packages-only -->
+Each project packs into a directory of its own, and only the packages it produced are pushed for it.
+A project whose name prefixes another's (`Acme` and `Acme.Client`) never pushes the other's package.
+
+<!-- claim: pack-failure-fails -->
+When `dotnet pack` fails, or produces no package, that project is recorded as a failure and the run
+fails at the end.
+
+## Pushing
+
+<!-- claim: api-key-required -->
+The action pushes with the `api-key` input, or with `NUGET_API_KEY` when the input is empty. With
+neither, the run fails before it packs anything.
+
+<!-- claim: push-to-each-source -->
+When `repositories` names NuGet sources, one per line, each package is pushed to each of them with
+`--source`. When it's empty, each package is pushed once, without `--source`, to every configured
+source.
+
+<!-- claim: failed-push-fails -->
+A push is judged by the exit code of `dotnet nuget push`. When it exits non-zero, the package is
+recorded as failed, the action carries on with the remaining pushes, and the run fails at the end.
+A `403 Forbidden` is a failure like any other.
+
+Before this rule, a push that failed while `skip-duplicate` was `true` (the default) was logged as
+"skipped", and the run succeeded with nothing published. A `403` counted as success.
+
+<!-- claim: duplicate-skipped -->
+When `skip-duplicate` is `true`, the action passes `--skip-duplicate`, and NuGet exits 0 when the
+feed already holds the version. A push that exits 0 and reports that the package already exists is
+listed in `skipped-packages`, not `published-packages`, and doesn't fail the run.
+
+A feed that answers a duplicate with `403` rather than `409 Conflict` (for example, Artifactory
+without overwrite permission) now fails the run. Publish a new version, or grant the permission.
+
+<!-- claim: key-never-logged -->
+The API key never appears in the action's log: not in the commands it logs for a dry run, and not
+in the output of a push, whether the push succeeds or fails. The action also registers the key as a
+mask, because it may arrive as a plain input rather than a secret.
+
+## Dry runs
+
+<!-- claim: dry-run -->
+When `dry-run` is `true`, the action packs nothing and pushes nothing. It logs each command it would
+run, and counts each push it would make as published.
+
+## Outputs
+
+<!-- claim: outputs -->
+`published-packages` and `skipped-packages` list packages as `FILE@SOURCE` (or `FILE` when no
+source was named), separated by commas. `published-count` is the number of packages in
+`published-packages`.

@@ -1,0 +1,362 @@
+-- Proofs for scripts/publish.sh, the whole of the action's logic.
+--
+-- Each proof builds a scratch solution, puts a fake `dotnet` first on PATH, runs the script, and
+-- reads what happened: the commands the fake recorded, the outputs the script wrote, its exit
+-- code and its log. The fake packs by writing NAME.VERSION.nupkg and answers `nuget push` the way
+-- NuGet does for the outcome a proof asks for, per source.
+--
+-- PUBLISH_SCRIPT points the suite at another copy of the script (to see a proof go red against
+-- the version before a fix).
+
+local SCRIPT = os.getenv("PUBLISH_SCRIPT") or (prova.root .. "/scripts/publish.sh")
+local D = "docs/design/publishing.md#"
+local KEY = "oy2-secret-key-8f3a"
+
+-- The fake CLI. FAKE_PUSH sets every push's outcome; FAKE_PUSH_<SOURCE> overrides one source
+-- (non-alphanumerics in the name become _). Outcomes: ok, dup, forbidden, fail.
+local FAKE = [=[#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$1" in
+  pack)
+    project="$2"; out=""; version="${FAKE_PROJECT_VERSION:-1.0.0}"; symbols=no
+    shift 2
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --output) out="$2"; shift ;;
+        -p:PackageVersion=*) version="${1#-p:PackageVersion=}" ;;
+        --include-symbols) symbols=yes ;;
+      esac
+      shift
+    done
+    name=$(basename "$project" .csproj)
+    case ",${FAKE_PACK_FAIL:-}," in *",$name,"*) echo "error: pack failed for $name"; exit 1 ;; esac
+    case ",${FAKE_PACK_EMPTY:-}," in *",$name,"*) exit 0 ;; esac
+    mkdir -p "$out"
+    : > "$out/$name.$version.nupkg"
+    [ "$symbols" = yes ] && : > "$out/$name.$version.symbols.nupkg"
+    echo "Successfully created package '$out/$name.$version.nupkg'."
+    exit 0 ;;
+  nuget)
+    [ "$2" = push ] || exit 2
+    file="$3"; source=""; skip=no
+    for ((i = 4; i <= $#; i++)); do
+      a="${!i}"
+      if [ "$a" = --source ]; then j=$((i + 1)); source="${!j}"; fi
+      [ "$a" = --skip-duplicate ] && skip=yes
+    done
+    var="FAKE_PUSH_$(printf '%s' "$source" | tr -c 'A-Za-z0-9' '_')"
+    mode="${!var:-${FAKE_PUSH:-ok}}"
+    echo "Pushing $(basename "$file") to '${source:-https://default.example/v3/index.json}'..."
+    case "$mode" in
+      ok) echo "  Created https://feed.example/ 120ms"; echo "Your package was pushed."; exit 0 ;;
+      dup)
+        if [ "$skip" = yes ]; then
+          echo "  Conflict https://feed.example/ 80ms"
+          echo "Package '$(basename "$file")' already exists at feed '${source:-default}'."
+          exit 0
+        fi
+        echo "Response status code does not indicate success: 409 (Conflict)."; exit 1 ;;
+      forbidden)
+        echo "  Forbidden https://feed.example/ 60ms"
+        echo "Response status code does not indicate success: 403 (Forbidden)."; exit 1 ;;
+      fail)
+        # Some failures echo the request back, key and all; the script must still redact it.
+        echo "error: request failed: dotnet nuget push $*"; exit 1 ;;
+    esac ;;
+esac
+exit 0
+]=]
+
+local function lines(s)
+  local out = {}
+  for l in (s or ""):gmatch("[^\n]+") do out[#out + 1] = l end
+  return out
+end
+
+-- A scratch solution. projects: list of { name, packable = bool, built = bool, dir = "src" }.
+local function world(t, projects)
+  local root = t:tempdir("world")
+  local w = { root = root, sln = root .. "/sln", bin = root .. "/bin", calls_file = root .. "/calls" }
+  fs.mkdir(w.sln)
+  fs.mkdir(w.bin)
+  fs.write(w.bin .. "/dotnet", FAKE)
+  shell.run({ "chmod", "+x", w.bin .. "/dotnet" }, { check = true })
+  fs.write(w.calls_file, "")
+
+  for _, p in ipairs(projects or {}) do
+    local dir = w.sln .. "/" .. (p.dir or "src") .. "/" .. p.name
+    shell.run({ "mkdir", "-p", dir }, { check = true })
+    local props = p.packable == false and "" or "    <IsPackable>true</IsPackable>\n"
+    fs.write(dir .. "/" .. p.name .. ".csproj",
+      "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n" .. props .. "  </PropertyGroup>\n</Project>\n")
+    if p.built ~= false then shell.run({ "mkdir", "-p", dir .. "/bin/Release" }, { check = true }) end
+  end
+
+  function w.path(name, dir) return w.sln .. "/" .. (dir or "src") .. "/" .. name .. "/" .. name .. ".csproj" end
+
+  -- Run the script. env: INPUT_* and FAKE_* overrides.
+  function w.publish(env)
+    local output = root .. "/github_output"
+    fs.write(output, "")
+    fs.write(w.calls_file, "")
+    local e = {
+      PATH = w.bin .. ":" .. os.getenv("PATH"),
+      FAKE_LOG = w.calls_file,
+      GITHUB_OUTPUT = output,
+      INPUT_SOLUTION_PATH = w.sln,
+      INPUT_API_KEY = KEY,
+    }
+    for k, v in pairs(env or {}) do e[k] = v end
+    local r = shell.run({ "bash", SCRIPT }, { cwd = w.sln, env = e, merge_stderr = true, timeout = "60s" })
+    local out = {}
+    for _, l in ipairs(lines(fs.read(output))) do
+      local k, v = l:match("^([%w%-_]+)=(.*)$")
+      if k then out[k] = v end
+    end
+    return { code = r.code, log = r.stdout, out = out, calls = lines(fs.read(w.calls_file)) }
+  end
+
+  return w
+end
+
+local function calls_of(r, verb)
+  local out = {}
+  for _, c in ipairs(r.calls) do
+    if c:sub(1, #verb) == verb then out[#out + 1] = c end
+  end
+  return out
+end
+
+-- ── Which projects ─────────────────────────────────────────────────────────────────────────────
+
+prova.test("named projects are the ones published, and a missing one is left out", {
+  covers = { D .. "named-projects" },
+}, function(t)
+  local w = world(t, { { name = "Acme" }, { name = "Other" } })
+  local r = w.publish({
+    INPUT_PROJECTS = w.path("Acme") .. "\n# a comment\n\n" .. w.sln .. "/src/Gone/Gone.csproj\n",
+  })
+  t:expect(r.code, r.log):equals(0)
+  local packs = calls_of(r, "pack")
+  t:expect(#packs):equals(1)
+  t:expect(packs[1]):contains("Acme.csproj")
+  t:expect(r.log):contains("project file not found")
+end)
+
+prova.test("discovery takes the packable projects only", {
+  covers = { D .. "discovers-packable" },
+}, function(t)
+  local w = world(t, { { name = "Acme" }, { name = "Plain", packable = false } })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  local packs = calls_of(r, "pack")
+  t:expect(#packs):equals(1)
+  t:expect(packs[1]):contains("Acme.csproj")
+end)
+
+prova.test("with nothing packable, every non-test project is taken", {
+  covers = { D .. "falls-back-to-non-test" },
+}, function(t)
+  local w = world(t, {
+    { name = "Acme", packable = false },
+    { name = "Acme.Tests", packable = false },
+    { name = "Acme.IntegrationTest", packable = false },
+  })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  local packs = calls_of(r, "pack")
+  t:expect(#packs):equals(1)
+  t:expect(packs[1]):contains("/Acme/Acme.csproj")
+end)
+
+prova.test("nothing to publish fails the run", {
+  covers = { D .. "nothing-to-publish-fails" },
+}, function(t)
+  local w = world(t, {})
+  local r = w.publish()
+  t:expect(r.code):equals(1)
+  t:expect(r.log):contains("no projects found")
+  t:expect(#r.calls):equals(0)
+end)
+
+prova.test("an unbuilt project fails the run, after the others are published", {
+  covers = { D .. "unbuilt-project-fails" },
+}, function(t)
+  local w = world(t, { { name = "Built" }, { name = "Unbuilt", built = false } })
+  local r = w.publish()
+  t:expect(r.code):equals(1)
+  t:expect(r.out["published-packages"]):equals("Built.1.0.0.nupkg")
+  t:expect(r.log):contains("Unbuilt has no bin/Release")
+end)
+
+-- ── Packing ────────────────────────────────────────────────────────────────────────────────────
+
+prova.test("pack runs in the configuration, with no build, the version and symbols", {
+  covers = { D .. "pack-arguments" },
+}, function(t)
+  local w = world(t, { { name = "Acme" } })
+  fs.mkdir(w.sln .. "/src/Acme/bin/Debug")
+  local r = w.publish({
+    INPUT_CONFIGURATION = "Debug",
+    INPUT_PACKAGE_VERSION = "2.3.4",
+    INPUT_INCLUDE_SYMBOLS = "true",
+    INPUT_VERBOSITY = "detailed",
+  })
+  t:expect(r.code, r.log):equals(0)
+  local pack = calls_of(r, "pack")[1]
+  t:expect(pack):contains("--configuration Debug")
+  t:expect(pack):contains("--no-build")
+  t:expect(pack):contains("--verbosity detailed")
+  t:expect(pack):contains("-p:PackageVersion=2.3.4 -p:Version=2.3.4")
+  t:expect(pack):contains("--include-symbols --include-source")
+  -- The version reached the package, and only the package (not its symbols twin) was pushed.
+  local pushes = calls_of(r, "nuget push")
+  t:expect(#pushes):equals(1)
+  t:expect(pushes[1]):contains("Acme.2.3.4.nupkg")
+
+  local plain = w.publish()
+  t:expect(calls_of(plain, "pack")[1]):never():contains("PackageVersion")
+  t:expect(calls_of(plain, "pack")[1]):never():contains("--include-symbols")
+end)
+
+prova.test("a project pushes only its own packages, never another's it prefixes", {
+  covers = { D .. "own-packages-only" },
+}, function(t)
+  local w = world(t, { { name = "Acme" }, { name = "Acme.Client" } })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  local pushes = calls_of(r, "nuget push")
+  -- Two projects, one package each: two pushes. A prefix match would push Acme.Client's twice.
+  t:expect(#pushes):equals(2)
+  t:expect(r.out["published-count"]):equals("2")
+end)
+
+prova.test("a failed or empty pack fails the run", {
+  covers = { D .. "pack-failure-fails" },
+}, function(t)
+  local w = world(t, { { name = "Broken" }, { name = "Empty" }, { name = "Good" } })
+  local r = w.publish({ FAKE_PACK_FAIL = "Broken", FAKE_PACK_EMPTY = "Empty" })
+  t:expect(r.code):equals(1)
+  t:expect(r.out["published-packages"]):equals("Good.1.0.0.nupkg")
+  t:expect(r.log):contains("Failed to pack Broken")
+  t:expect(r.log):contains("Packing Empty produced no package")
+end)
+
+-- ── Pushing ────────────────────────────────────────────────────────────────────────────────────
+
+prova.test("the key comes from the input, else NUGET_API_KEY, else the run fails", {
+  covers = { D .. "api-key-required" },
+}, function(t)
+  local w = world(t, { { name = "Acme" } })
+
+  local from_env = w.publish({ INPUT_API_KEY = "", NUGET_API_KEY = "env-key-123" })
+  t:expect(from_env.code, from_env.log):equals(0)
+  t:expect(calls_of(from_env, "nuget push")[1]):contains("--api-key env-key-123")
+
+  local from_input = w.publish({ NUGET_API_KEY = "env-key-123" })
+  t:expect(calls_of(from_input, "nuget push")[1]):contains("--api-key " .. KEY)
+
+  local none = w.publish({ INPUT_API_KEY = "", NUGET_API_KEY = "" })
+  t:expect(none.code):equals(1)
+  t:expect(none.log):contains("no API key")
+  t:expect(#none.calls, "nothing packed without a key"):equals(0)
+end)
+
+prova.test("each package goes to each named source, or once to every configured one", {
+  covers = { D .. "push-to-each-source" },
+}, function(t)
+  local w = world(t, { { name = "Acme" } })
+  local named = w.publish({ INPUT_REPOSITORIES = "github\n# skip me\nartifactory\n" })
+  t:expect(named.code, named.log):equals(0)
+  local pushes = calls_of(named, "nuget push")
+  t:expect(#pushes):equals(2)
+  t:expect(pushes[1]):contains("--source github")
+  t:expect(pushes[2]):contains("--source artifactory")
+  t:expect(named.out["published-packages"]):equals("Acme.1.0.0.nupkg@github,Acme.1.0.0.nupkg@artifactory")
+
+  local all = w.publish()
+  local once = calls_of(all, "nuget push")
+  t:expect(#once):equals(1)
+  t:expect(once[1]):never():contains("--source")
+  t:expect(all.out["published-packages"]):equals("Acme.1.0.0.nupkg")
+end)
+
+prova.test("a failed push fails the run, even with skip-duplicate on, and a 403 is a failure", {
+  covers = { D .. "failed-push-fails" },
+}, function(t)
+  local w = world(t, { { name = "Acme" } })
+  for _, mode in ipairs({ "fail", "forbidden" }) do
+    local r = w.publish({
+      INPUT_REPOSITORIES = "broken\ngood",
+      FAKE_PUSH_broken = mode,
+      INPUT_SKIP_DUPLICATE = "true",
+    })
+    t:expect(r.code, mode .. ": " .. r.log):equals(1)
+    -- The other source was still pushed to.
+    t:expect(r.out["published-packages"], mode):equals("Acme.1.0.0.nupkg@good")
+    t:expect(r.out["skipped-packages"], mode .. ": a failure is not a skip"):equals("")
+    t:expect(r.log, mode):contains("Failed to publish Acme.1.0.0.nupkg@broken")
+  end
+end)
+
+prova.test("a version the feed already holds is skipped, not published, and not a failure", {
+  covers = { D .. "duplicate-skipped" },
+}, function(t)
+  local w = world(t, { { name = "Acme" } })
+  local r = w.publish({ INPUT_REPOSITORIES = "old\nnew", FAKE_PUSH_old = "dup" })
+  t:expect(r.code, r.log):equals(0)
+  t:expect(calls_of(r, "nuget push")[1]):contains("--skip-duplicate")
+  t:expect(r.out["skipped-packages"]):equals("Acme.1.0.0.nupkg@old")
+  t:expect(r.out["published-packages"]):equals("Acme.1.0.0.nupkg@new")
+  t:expect(r.out["published-count"]):equals("1")
+
+  -- With skip-duplicate off, NuGet fails a duplicate, and so does the run.
+  local strict = w.publish({ INPUT_SKIP_DUPLICATE = "false", FAKE_PUSH = "dup" })
+  t:expect(calls_of(strict, "nuget push")[1]):never():contains("--skip-duplicate")
+  t:expect(strict.code):equals(1)
+end)
+
+prova.test("the API key never reaches the log, and is registered as a mask", {
+  covers = { D .. "key-never-logged" },
+}, function(t)
+  local w = world(t, { { name = "Acme" } })
+  for _, env in ipairs({
+    { FAKE_PUSH = "ok" },
+    { FAKE_PUSH = "fail" },
+    { FAKE_PUSH = "forbidden" },
+    { INPUT_DRY_RUN = "true" },
+  }) do
+    local r = w.publish(env)
+    local label = env.FAKE_PUSH or "dry run"
+    -- The mask line is the one place the key appears, and the runner consumes it.
+    local unmasked = r.log:gsub("::add%-mask::[^\n]*", "")
+    t:expect(unmasked, label):never():contains(KEY)
+    t:expect(r.log, label):contains("::add-mask::" .. KEY)
+  end
+end)
+
+-- ── Dry runs and outputs ───────────────────────────────────────────────────────────────────────
+
+prova.test("a dry run packs and pushes nothing, and logs what it would run", {
+  covers = { D .. "dry-run" },
+}, function(t)
+  local w = world(t, { { name = "Acme" } })
+  local r = w.publish({ INPUT_DRY_RUN = "true", INPUT_REPOSITORIES = "github", INPUT_PACKAGE_VERSION = "9.9.9" })
+  t:expect(r.code, r.log):equals(0)
+  t:expect(#r.calls, "the fake dotnet was never called"):equals(0)
+  t:expect(r.log):contains("DRY RUN: would run: dotnet pack")
+  t:expect(r.log):contains("DRY RUN: would run: dotnet nuget push")
+  t:expect(r.out["published-packages"]):equals("Acme.9.9.9.nupkg@github")
+  t:expect(r.out["published-count"]):equals("1")
+end)
+
+prova.test("outputs list FILE@SOURCE, comma-separated, with a matching count", {
+  covers = { D .. "outputs" },
+}, function(t)
+  local w = world(t, { { name = "A" }, { name = "B" } })
+  local r = w.publish({ INPUT_REPOSITORIES = "one\ntwo", FAKE_PUSH_two = "dup" })
+  t:expect(r.code, r.log):equals(0)
+  t:expect(r.out["published-packages"]):equals("A.1.0.0.nupkg@one,B.1.0.0.nupkg@one")
+  t:expect(r.out["skipped-packages"]):equals("A.1.0.0.nupkg@two,B.1.0.0.nupkg@two")
+  t:expect(r.out["published-count"]):equals("2")
+end)
