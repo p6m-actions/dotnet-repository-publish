@@ -22,12 +22,13 @@ A GitHub Action that packages and publishes .NET libraries to configured NuGet r
 This action should be used after building your .NET solution and configuring repository authentication with `dotnet-repository-login`.
 
 ```yaml
-- name: Login to NuGet repositories
+- name: Login to the private feed
   uses: p6m-actions/dotnet-repository-login@v1
   with:
-    credentials: |
-      nuget-org=${{ secrets.NUGET_API_KEY }}
-      private-repo=${{ secrets.PRIVATE_REPO_TOKEN }}
+    repository: private-repo
+    repository-url: https://nuget.example.com/v3/index.json
+    username: ${{ secrets.PRIVATE_REPO_USER }}
+    password: ${{ secrets.PRIVATE_REPO_TOKEN }}
 
 - name: Publish packages
   uses: p6m-actions/dotnet-repository-publish@v1
@@ -35,6 +36,8 @@ This action should be used after building your .NET solution and configuring rep
     solution-path: './src'
     configuration: 'Release'
     package-version: '1.2.3'
+    repositories: private-repo
+    api-key: ${{ secrets.PRIVATE_REPO_TOKEN }}
 ```
 
 ## Inputs
@@ -50,6 +53,7 @@ This action should be used after building your .NET solution and configuring rep
 | `include-symbols` | Include symbol packages (.snupkg) | No | `false` |
 | `dry-run` | Perform a dry run without actually publishing | No | `false` |
 | `verbosity` | MSBuild verbosity level | No | `minimal` |
+| `api-key` | API key to push with. If empty, the `NUGET_API_KEY` environment variable is used; with neither, the run fails | No | _(empty)_ |
 
 ## Outputs
 
@@ -117,7 +121,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Build solution
         uses: p6m-actions/dotnet-build@v1
@@ -126,14 +130,13 @@ jobs:
           configuration: 'Release'
           run-tests: true
 
-      - name: Login to repositories
+      - name: Login to the private feed
         uses: p6m-actions/dotnet-repository-login@v1
         with:
-          repository-urls: |
-            private-repo=https://nuget.example.com/v3/index.json
-          credentials: |
-            nuget-org=${{ secrets.NUGET_API_KEY }}
-            private-repo=${{ secrets.PRIVATE_REPO_TOKEN }}
+          repository: private-repo
+          repository-url: https://nuget.example.com/v3/index.json
+          username: ${{ secrets.PRIVATE_REPO_USER }}
+          password: ${{ secrets.PRIVATE_REPO_TOKEN }}
 
       - name: Publish packages
         uses: p6m-actions/dotnet-repository-publish@v1
@@ -143,6 +146,8 @@ jobs:
           package-version: ${{ github.ref_name }}
           include-symbols: true
           skip-duplicate: true
+          repositories: private-repo
+          api-key: ${{ secrets.PRIVATE_REPO_TOKEN }}
         id: publish
 
       - name: Summary
@@ -207,3 +212,41 @@ Or use a `Directory.Build.props` file in your solution root:
   </PropertyGroup>
 </Project>
 ```
+
+## How a push is judged
+
+- A push succeeds when `dotnet nuget push` exits 0.
+- With `skip-duplicate` on, NuGet exits 0 when the feed already holds the version. The action lists
+  that package in `skipped-packages`, and the run still succeeds.
+- Any push that exits non-zero fails the run. The action finishes the remaining pushes first, so
+  the log shows every outcome.
+- Artifactory answers a duplicate with `403 Forbidden` when the publisher can't overwrite, so a
+  re-run of a job that already published gets a `403`. With `skip-duplicate` on, the action then
+  asks the feed (`dotnet package search --exact-match`, .NET SDK 8.0.200 or later) whether it holds
+  that exact version. If it does, the package is skipped; if not, or the feed can't be asked, the
+  run fails.
+- The API key never appears in the log. The action registers it as a mask, and redacts it from every
+  command and every push output it prints.
+
+## Design
+
+The action's behavior is specified in [docs/design/publishing.md](docs/design/publishing.md): which
+projects it publishes, how it packs them, how each push is judged, and what it logs and outputs. Each
+rule there carries a claim that a proof in [proofs/](proofs/) discharges.
+
+## Development
+
+The action's logic lives in [scripts/publish.sh](scripts/publish.sh); `action.yml` passes its inputs
+as environment variables. Changes follow the chain from the design docs to the proofs:
+
+1. State the behavior in `docs/design/`, with a `<!-- claim: id -->` anchor.
+2. Prove it in `proofs/`, naming the claim with `covers`.
+3. Change the script.
+
+```shell
+prova                  # run the proofs (they use a fake dotnet, so no SDK or feed is needed)
+prova attest           # every claim is evidenced by a proof that passed
+prova specs backfill   # every proof is backed by a claim
+```
+
+CI runs all three on every pull request.
