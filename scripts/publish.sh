@@ -7,7 +7,7 @@
 #   INPUT_CONFIGURATION    build configuration the projects were built in (default: Release)
 #   INPUT_PROJECTS         project paths, one per line; empty: discover packable projects
 #   INPUT_PACKAGE_VERSION  version to pack with; empty: each project's own version
-#   INPUT_REPOSITORIES     NuGet source names, one per line; empty: every configured source
+#   INPUT_REPOSITORIES     NuGet source names, one per line; empty: NuGet's defaultPushSource
 #   INPUT_SKIP_DUPLICATE   true: a version the feed already holds is skipped, not an error
 #   INPUT_INCLUDE_SYMBOLS  true: also pack symbols and sources
 #   INPUT_DRY_RUN          true: pack and push nothing; log what would run
@@ -93,7 +93,7 @@ if [ -n "$repositories_input" ]; then
     log "Will publish to repository: $repo"
   done <<< "$repositories_input"
 else
-  log "No repositories named; pushing to every configured source"
+  log "No repositories named; pushing to NuGet's default push source (defaultPushSource)"
 fi
 
 published=""
@@ -130,13 +130,19 @@ feed_holds() {
   done
   [ -n "${version:-}" ] || return 1
 
-  search=(dotnet package search "$id" --exact-match --prerelease --format json)
-  [ -n "$source" ] && search+=(--source "$source")
+  # Ask the source the push went to, and no other: a mirror that holds the version says nothing
+  # about the feed that refused it. With no source named, NuGet pushed to its defaultPushSource;
+  # when none is configured, there is no feed to ask, and the push failed.
+  if [ -z "$source" ]; then
+    source=$(DOTNET_NOLOGO=1 dotnet nuget config get defaultPushSource 2>/dev/null | tail -n 1) || return 1
+    [ -n "$source" ] || return 1
+  fi
+  search=(dotnet package search "$id" --exact-match --prerelease --format json --source "$source")
   out=$("${search[@]}" 2>&1) || return 1
   grep -qiF "\"id\": \"$id\"" <<< "$out" && grep -qF "\"version\": \"$version\"" <<< "$out"
 }
 
-# Pushes one package to one source ("" = every configured source) and records the outcome.
+# Pushes one package to one source ("" = NuGet's defaultPushSource) and records the outcome.
 push() {
   local file="$1" source="$2"
   local name label cmd out code

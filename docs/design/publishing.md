@@ -55,8 +55,9 @@ neither, the run fails before it packs anything.
 
 <!-- claim: push-to-each-source -->
 When `repositories` names NuGet sources, one per line, each package is pushed to each of them with
-`--source`. When it's empty, each package is pushed once, without `--source`, to every configured
-source.
+`--source`. When it's empty, each package is pushed once, without `--source`, which sends it to
+NuGet's default push source (`defaultPushSource` in NuGet config) and nowhere else. NuGet fails the
+push when no default push source is set.
 
 <!-- claim: failed-push-fails -->
 A push is judged by the exit code of `dotnet nuget push`. When it exits non-zero, the package is
@@ -75,9 +76,12 @@ listed in `skipped-packages`, not `published-packages`, and doesn't fail the run
 Some feeds answer a duplicate with `403 Forbidden` rather than `409 Conflict`: Artifactory does when
 the publisher lacks overwrite permission, so re-running a job that already published gets a `403`.
 A `403` alone can't tell a duplicate from a refusal, so when `skip-duplicate` is `true` and a push
-is refused with `403`, the action asks the feed with `dotnet package search ID --exact-match`. If the
-feed holds exactly that package id and version, the package is listed in `skipped-packages`. If it
-doesn't, or the search fails, the push failed. With `skip-duplicate` set to `false`, a `403` is
+is refused with `403`, the action asks the feed with `dotnet package search ID --exact-match`,
+scoped with `--source` to the feed that refused the push: the named repository, or with none named,
+`defaultPushSource`. Another configured feed, such as a read-only mirror, is never asked, so a copy
+there can't hide a refusal. If the feed holds exactly that package id and version, the package is
+listed in `skipped-packages`. If it doesn't, the search fails, or no default push source is
+configured, the push failed. With `skip-duplicate` set to `false`, a `403` is
 always a failure. The search needs .NET SDK 8.0.200 or later.
 
 <!-- claim: key-never-logged -->

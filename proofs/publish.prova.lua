@@ -52,6 +52,11 @@ case "$1" in
     echo '] } ] }'
     exit 0 ;;
   nuget)
+    # dotnet nuget config get defaultPushSource: FAKE_DEFAULT_PUSH_SOURCE, or not found.
+    if [ "$2" = config ] && [ "$3" = get ] && [ "$4" = defaultPushSource ]; then
+      [ -n "${FAKE_DEFAULT_PUSH_SOURCE:-}" ] || { echo "error: Key 'defaultPushSource' not found."; exit 1; }
+      echo "$FAKE_DEFAULT_PUSH_SOURCE"; exit 0
+    fi
     [ "$2" = push ] || exit 2
     file="$3"; source=""; skip=no
     for ((i = 4; i <= $#; i++)); do
@@ -279,7 +284,7 @@ prova.test("the key comes from the input, else NUGET_API_KEY, else the run fails
   t:expect(#none.calls, "nothing packed without a key"):equals(0)
 end)
 
-prova.test("each package goes to each named source, or once to every configured one", {
+prova.test("each package goes to each named source, or once to the default push source", {
   covers = { D .. "push-to-each-source" },
 }, function(t)
   local w = world(t, { { name = "Acme" } })
@@ -320,7 +325,7 @@ prova.test("a 403 is a duplicate only when the feed holds that exact version", {
   covers = { D .. "forbidden-checked-by-value" },
 }, function(t)
   local w = world(t, { { name = "Acme.Client" } })
-  local base = { FAKE_PUSH = "forbidden", INPUT_PACKAGE_VERSION = "1.2.3" }
+  local base = { FAKE_PUSH = "forbidden", INPUT_PACKAGE_VERSION = "1.2.3", FAKE_DEFAULT_PUSH_SOURCE = "push-feed" }
   local function with(extra)
     local e = {}
     for k, v in pairs(base) do e[k] = v end
@@ -334,6 +339,18 @@ prova.test("a 403 is a duplicate only when the feed holds that exact version", {
   t:expect(dup.out["skipped-packages"]):equals("Acme.Client.1.2.3.nupkg")
   local search = calls_of(dup, "package search")[1]
   t:expect(search):contains("package search Acme.Client --exact-match")
+  -- Only the feed that refused the push is asked: with no repositories named, the default push source.
+  t:expect(search):contains("--source push-feed")
+
+  -- No default push source configured: there's no feed to ask, so the 403 is a failure.
+  local nodefault = with({ FAKE_FEED_HAS = "Acme.Client@1.2.3", FAKE_DEFAULT_PUSH_SOURCE = "" })
+  t:expect(nodefault.code, nodefault.log):equals(1)
+  t:expect(#calls_of(nodefault, "package search")):equals(0)
+
+  -- A named repository is the feed asked.
+  local named = with({ FAKE_FEED_HAS = "Acme.Client@1.2.3", INPUT_REPOSITORIES = "artifactory" })
+  t:expect(named.code, named.log):equals(0)
+  t:expect(calls_of(named, "package search")[1]):contains("--source artifactory")
 
   -- It holds another version, or nothing: the refusal was a refusal.
   for _, has in ipairs({ "Acme.Client@1.2.2 Acme@1.2.3", "" }) do
@@ -349,7 +366,7 @@ prova.test("a 403 is a duplicate only when the feed holds that exact version", {
   -- An id part that starts with a digit is still the id: Acme.2D at 1.2.3, not Acme at 2D.1.2.3.
   local w2 = world(t, { { name = "Acme.2D" } }, "digits")
   local digits = w2.publish({ FAKE_PUSH = "forbidden", INPUT_PACKAGE_VERSION = "1.2.3",
-    FAKE_FEED_HAS = "Acme.2D@1.2.3" })
+    FAKE_FEED_HAS = "Acme.2D@1.2.3", FAKE_DEFAULT_PUSH_SOURCE = "push-feed" })
   t:expect(digits.code, digits.log):equals(0)
   t:expect(calls_of(digits, "package search")[1]):contains("package search Acme.2D --exact-match")
 
