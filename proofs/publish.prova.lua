@@ -362,6 +362,13 @@ prova.test("a 403 is a duplicate only when the feed holds that exact version", {
   -- The feed can't be asked: fail closed.
   local blind = with({ FAKE_FEED_HAS = "Acme.Client@1.2.3", FAKE_SEARCH_FAIL = "1" })
   t:expect(blind.code):equals(1)
+  -- ...and the log says the search can't use the API key, the usual reason a feed can't be asked.
+  t:expect(blind.log):contains("not the API key")
+
+  -- A plain failure, not a 403, carries no such hint.
+  local plain = with({ FAKE_PUSH = "fail" })
+  t:expect(plain.code):equals(1)
+  t:expect(plain.log):never():contains("not the API key")
 
   -- An id part that starts with a digit is still the id: Acme.2D at 1.2.3, not Acme at 2D.1.2.3.
   local w2 = world(t, { { name = "Acme.2D" } }, "digits")

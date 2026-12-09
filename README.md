@@ -48,7 +48,7 @@ This action should be used after building your .NET solution and configuring rep
 | `configuration` | Build configuration (Debug or Release) | No | `Release` |
 | `projects` | Specific project paths to publish (one per line). If not specified, all packable projects will be published | No | _(empty)_ |
 | `package-version` | Version to assign to the packages. If not specified, uses project version | No | _(empty)_ |
-| `repositories` | Repository names to publish to (one per line). Must match names configured in dotnet-repository-login. If not specified, publishes to all configured repositories | No | _(empty)_ |
+| `repositories` | Repository names to publish to (one per line). Must match names configured in dotnet-repository-login. If not specified, NuGet pushes to its `defaultPushSource` only | No | _(empty)_ |
 | `skip-duplicate` | Skip publishing if package version already exists | No | `true` |
 | `include-symbols` | Include symbol packages (.snupkg) | No | `false` |
 | `dry-run` | Perform a dry run without actually publishing | No | `false` |
@@ -67,7 +67,7 @@ This action should be used after building your .NET solution and configuring rep
 
 ### Basic Usage
 
-Publish all packable projects to all configured repositories:
+Publish all packable projects to NuGet's `defaultPushSource`:
 
 ```yaml
 - name: Publish NuGet packages
@@ -224,7 +224,10 @@ Or use a `Directory.Build.props` file in your solution root:
   re-run of a job that already published gets a `403`. With `skip-duplicate` on, the action then
   asks the feed (`dotnet package search --exact-match`, .NET SDK 8.0.200 or later) whether it holds
   that exact version. If it does, the package is skipped; if not, or the feed can't be asked, the
-  run fails.
+  run fails. The search signs in with the credentials NuGet has stored for that source (what
+  `dotnet-repository-login` writes), not with `api-key`, so a source the job reaches only through
+  `api-key` or `NUGET_API_KEY` can't be asked, and a duplicate re-run there fails. Log in to the
+  source with `dotnet-repository-login` to have duplicates skipped.
 - The API key never appears in the log. The action registers it as a mask, and redacts it from every
   command and every push output it prints.
 

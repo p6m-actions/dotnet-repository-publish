@@ -84,6 +84,11 @@ listed in `skipped-packages`. If it doesn't, the search fails, or no default pus
 configured, the push failed. With `skip-duplicate` set to `false`, a `403` is
 always a failure. The search needs .NET SDK 8.0.200 or later.
 
+The search signs in with the credentials NuGet has stored for that source, the ones
+`dotnet-repository-login` writes, never with the push's API key: `dotnet package search` takes no
+key. A source the job reaches only through the API key can't be searched, so a duplicate `403` there
+stays a failure, and the failure's log says why.
+
 <!-- claim: key-never-logged -->
 The API key never appears in the action's log: not in the commands it logs for a dry run, and not
 in the output of a push, whether the push succeeds or fails. The action also registers the key as a

@@ -21,7 +21,7 @@ inputs:
     required: false
     default: ""
   repositories:
-    description: "Repository names to publish to (one per line). If not specified, publishes to all configured repositories"
+    description: "Repository names to publish to (one per line). If not specified, NuGet pushes to its defaultPushSource only"
     required: false
     default: ""
   skip-duplicate:

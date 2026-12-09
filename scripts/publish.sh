@@ -133,6 +133,11 @@ feed_holds() {
   # Ask the source the push went to, and no other: a mirror that holds the version says nothing
   # about the feed that refused it. With no source named, NuGet pushed to its defaultPushSource;
   # when none is configured, there is no feed to ask, and the push failed.
+  #
+  # The search authenticates with the credentials stored for that source in NuGet config (what
+  # dotnet-repository-login writes), never with the push's --api-key: `dotnet package search` takes
+  # no key. A source the job reaches only through NUGET_API_KEY can't be searched, so a re-run's
+  # duplicate 403 there stays a failure; the push() log says so.
   if [ -z "$source" ]; then
     source=$(DOTNET_NOLOGO=1 dotnet nuget config get defaultPushSource 2>/dev/null | tail -n 1) || return 1
     [ -n "$source" ] || return 1
@@ -165,12 +170,18 @@ push() {
   redact "$out"
   echo
 
-  if [ "$code" -ne 0 ] && [ "$skip_duplicate" = "true" ] && grep -q "403" <<< "$out" \
-      && feed_holds "$file" "$source"; then
+  local forbidden=false
+  [ "$code" -ne 0 ] && [ "$skip_duplicate" = "true" ] && grep -q "403" <<< "$out" && forbidden=true
+  if [ "$forbidden" = "true" ] && feed_holds "$file" "$source"; then
     log "⚠ $label was refused (403), and the feed already holds that version (skipped)"
     skipped="${skipped}${label},"
   elif [ "$code" -ne 0 ]; then
     log "✗ Failed to publish $label (exit $code)"
+    if [ "$forbidden" = "true" ]; then
+      log "  The feed didn't confirm it holds this version. The check searches with the source's"
+      log "  stored NuGet credentials (dotnet-repository-login), not the API key; a source reached"
+      log "  only through the API key can't be searched, so a duplicate there still fails."
+    fi
     failed="${failed}${label},"
   elif [ "$skip_duplicate" = "true" ] && is_duplicate "$out"; then
     log "⚠ $label is already on the feed (skipped)"
