@@ -1,0 +1,34 @@
+name: Proofs
+
+# Runs the Prova proofs for scripts/publish.sh (.prova/prova.toml, proofs/). They drive the script
+# against a fake `dotnet`, so the job needs no secrets, packs nothing and pushes nothing.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    name: Prova
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # prova-rs/run-action v1.0.52, pinned to its commit.
+      - uses: prova-rs/run-action@6681aec3bea505a09a746ae7f8cd8b4359a91e37
+        with:
+          profile: ci
+          # The suite declares no packages, so there is nothing to cache.
+          cache-packages: "false"
+
+      # The design docs are the spec (docs/design/): every claim there must be evidenced by a
+      # proof that passed in the run above, and every proof must be backed by a claim. The action
+      # leaves prova on PATH and the run record in .prova/var/.
+      - name: Every claim proven
+        run: prova attest
+
+      - name: Every proof backed by a claim
+        run: prova specs backfill
