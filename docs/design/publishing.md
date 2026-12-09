@@ -19,8 +19,18 @@ ignored.
 When `projects` is empty, the action publishes every `.csproj` under `solution-path` that sets
 `IsPackable` to `true` or declares a `PackageId`.
 
+<!-- claim: skips-unpackable -->
+Discovery asks MSBuild for each project's evaluated `IsPackable` (`dotnet msbuild -getProperty`).
+A project it evaluates as `false`, such as a web SDK project that doesn't set `IsPackable` to
+`true`, is skipped with a warning, because `dotnet pack` would write no package for it. When every
+project discovery found is skipped this way, nothing is published and the run passes. A failed
+query leaves the project in, so a pack that writes nothing still fails the run.
+
+Before this rule, v1.6 failed every run for a solution with a web SDK `*.Server` project that
+declares a `PackageId`, after publishing the other projects' packages.
+
 <!-- claim: falls-back-to-non-test -->
-When no project under `solution-path` is explicitly packable, the action publishes every project
+When no project under `solution-path` sets `IsPackable` to `true` or declares a `PackageId`, the action publishes every project
 whose path doesn't mark it as a test project (`.Test`, `.Tests`, `.IntegrationTest`, `.UnitTest`,
 `.PerformanceTest`).
 
@@ -98,7 +108,8 @@ mask, because it may arrive as a plain input rather than a secret.
 
 <!-- claim: dry-run -->
 When `dry-run` is `true`, the action packs nothing and pushes nothing. It logs each command it would
-run, and counts each push it would make as published.
+run, and counts each push it would make as published. Discovery's `IsPackable` query still runs,
+since it only reads the project.
 
 ## Outputs
 

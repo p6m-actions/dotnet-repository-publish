@@ -59,18 +59,40 @@ if [ -n "$projects_input" ]; then
     fi
   done <<< "$projects_input"
 else
+  # Whether MSBuild would pack a project: its evaluated IsPackable, which the web SDK sets to false
+  # (an ASP.NET Core *.Server project), as Directory.Build.props may too. Discovery skips such a
+  # project with a warning, since `dotnet pack` would write no package for it. An answer other than
+  # "false", or a failed query, leaves the project in, and a pack that writes nothing still fails.
+  packable() {
+    local answer
+    answer=$(dotnet msbuild "$1" -getProperty:IsPackable -p:Configuration="$configuration" 2>/dev/null) || return 0
+    answer=$(printf '%s' "$answer" | tr -d '[:space:]')
+    if [ "$answer" = "false" ]; then
+      log "⚠ Skipping $1: IsPackable is false (the web SDK's default), so it has no package to publish"
+      unpackable=$((unpackable + 1))
+      return 1
+    fi
+    return 0
+  }
+
+  unpackable=0
+  matched=0
   log "Discovering packable projects under $solution_path"
   while IFS= read -r -d '' project; do
-    if grep -q -E "(IsPackable.*true|PackageId)" "$project" 2>/dev/null; then
+    grep -q -E "(IsPackable.*true|PackageId)" "$project" 2>/dev/null || continue
+    matched=$((matched + 1))
+    if packable "$project"; then
       projects+=("$project")
       log "Found packable project: $project"
     fi
   done < <(find "$solution_path" -name "*.csproj" -print0 | sort -z)
 
-  if [ ${#projects[@]} -eq 0 ]; then
+  # The fallback is for a solution that marks nothing packable, never for one whose marked projects
+  # MSBuild says can't be packed: that would publish projects nobody asked for.
+  if [ "$matched" -eq 0 ]; then
     log "No explicitly packable projects; taking every project that isn't a test project"
     while IFS= read -r -d '' project; do
-      if [[ ! "$project" =~ \.(Test|Tests|IntegrationTest|UnitTest|PerformanceTest) ]]; then
+      if [[ ! "$project" =~ \.(Test|Tests|IntegrationTest|UnitTest|PerformanceTest) ]] && packable "$project"; then
         projects+=("$project")
         log "Added project: $project"
       fi
@@ -79,6 +101,12 @@ else
 fi
 
 if [ ${#projects[@]} -eq 0 ]; then
+  if [ "${unpackable:-0}" -gt 0 ]; then
+    # Every project discovery found is one MSBuild won't pack: nothing to publish, and nothing wrong.
+    log "⚠ Every discovered project has IsPackable false; nothing to publish"
+    { echo "published-packages="; echo "published-count=0"; echo "skipped-packages="; } >> "$output"
+    exit 0
+  fi
   log "Error: no projects found to publish"
   exit 1
 fi
