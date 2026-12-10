@@ -68,7 +68,7 @@ else
     answer=$(dotnet msbuild "$1" -getProperty:IsPackable -p:Configuration="$configuration" 2>/dev/null) || return 0
     answer=$(printf '%s' "$answer" | tr -d '[:space:]')
     if [ "$answer" = "false" ]; then
-      log "⚠ Skipping $1: IsPackable is false (the web SDK's default), so it has no package to publish"
+      log "⚠ Skipping $1: MSBuild evaluates IsPackable as false (for example, the web SDK default), so it has no package to publish"
       unpackable=$((unpackable + 1))
       return 1
     fi

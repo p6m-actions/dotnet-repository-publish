@@ -206,6 +206,35 @@ prova.test("with nothing packable, every non-test project is taken", {
   t:expect(packs[1]):contains("/Acme/Acme.csproj")
 end)
 
+prova.test("the fallback skips a project MSBuild won't pack", {
+  covers = { D .. "falls-back-to-non-test", D .. "skips-unpackable" },
+}, function(t)
+  -- Nothing marked packable, so the fallback runs; the web SDK project in it has no package.
+  local w = world(t, {
+    { name = "Acme", packable = false },
+    { name = "Acme.Server", web = true, packable = false },
+  })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  local packs = calls_of(r, "pack")
+  t:expect(#packs, "only the library is packed"):equals(1)
+  t:expect(packs[1]):contains("/Acme/Acme.csproj")
+  t:expect(r.log):contains("Skipping")
+end)
+
+prova.test("a fallback with only web SDK projects publishes nothing and passes", {
+  covers = { D .. "falls-back-to-non-test", D .. "skips-unpackable", D .. "nothing-to-publish-fails" },
+}, function(t)
+  local w = world(t, {
+    { name = "Acme.Server", web = true, packable = false },
+    { name = "Acme.Server.Tests", packable = false },
+  })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  t:expect(#calls_of(r, "pack")):equals(0)
+  t:expect(r.out["published-count"]):equals("0")
+end)
+
 prova.test("discovery skips a project MSBuild won't pack, and publishes the rest", {
   covers = { D .. "skips-unpackable" },
 }, function(t)
@@ -221,7 +250,7 @@ prova.test("discovery skips a project MSBuild won't pack, and publishes the rest
   t:expect(packs):contains("Acme.Client.csproj")
   t:expect(packs):contains("Acme.Api.csproj")
   t:expect(packs, "the web project with no IsPackable is never packed"):never():contains("Acme.Server.csproj")
-  t:expect(r.log):contains("Skipping " .. w.path("Acme.Server") .. ": IsPackable is false")
+  t:expect(r.log):contains("Skipping " .. w.path("Acme.Server") .. ": MSBuild evaluates IsPackable as false")
   t:expect(r.out["published-count"]):equals("2")
 end)
 

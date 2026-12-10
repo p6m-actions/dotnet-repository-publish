@@ -30,12 +30,15 @@ Before this rule, v1.6 failed every run for a solution with a web SDK `*.Server`
 declares a `PackageId`, after publishing the other projects' packages.
 
 <!-- claim: falls-back-to-non-test -->
-When no project under `solution-path` sets `IsPackable` to `true` or declares a `PackageId`, the action publishes every project
-whose path doesn't mark it as a test project (`.Test`, `.Tests`, `.IntegrationTest`, `.UnitTest`,
-`.PerformanceTest`).
+When no project under `solution-path` sets `IsPackable` to `true` or declares a `PackageId`, the
+action publishes every project whose path doesn't mark it as a test project (`.Test`, `.Tests`,
+`.IntegrationTest`, `.UnitTest`, `.PerformanceTest`) and that MSBuild would pack. The fallback skips
+a project MSBuild evaluates as `IsPackable` false, as `skips-unpackable` describes, so a solution
+whose only non-test projects are web SDK projects publishes nothing and passes.
 
 <!-- claim: nothing-to-publish-fails -->
-When no project is left to publish, the run fails.
+When no project is left to publish and none was skipped because MSBuild won't pack it, the run
+fails: no project was named or found, or every named project is missing.
 
 <!-- claim: unbuilt-project-fails -->
 The action packs with `--no-build`, so each project must already be built in `configuration`. A
