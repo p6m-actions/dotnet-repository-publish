@@ -17,6 +17,17 @@ local KEY = "oy2-secret-key-8f3a"
 local FAKE = [=[#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG"
 case "$1" in
+  msbuild)
+    # dotnet msbuild PROJECT -getProperty:IsPackable: false for a web SDK project that doesn't set
+    # IsPackable true, or any project that sets it false, as MSBuild evaluates; FAKE_MSBUILD_FAIL
+    # makes the query itself fail.
+    [ -n "${FAKE_MSBUILD_FAIL:-}" ] && { echo "error MSB1009: Project file does not exist."; exit 1; }
+    if grep -q '<IsPackable>false' "$2" || { grep -q 'Sdk.Web' "$2" && ! grep -q '<IsPackable>true' "$2"; }; then
+      echo false
+    else
+      echo true
+    fi
+    exit 0 ;;
   pack)
     project="$2"; out=""; version="${FAKE_PROJECT_VERSION:-1.0.0}"; symbols=no
     shift 2
@@ -108,9 +119,13 @@ local function world(t, projects, label)
   for _, p in ipairs(projects or {}) do
     local dir = w.sln .. "/" .. (p.dir or "src") .. "/" .. p.name
     shell.run({ "mkdir", "-p", dir }, { check = true })
-    local props = p.packable == false and "" or "    <IsPackable>true</IsPackable>\n"
+    -- packable = false marks nothing; package_id declares a PackageId instead of IsPackable;
+    -- web = true uses the web SDK, which MSBuild evaluates as IsPackable false unless it is set.
+    local props = p.package_id and ("    <PackageId>" .. p.package_id .. "</PackageId>\n")
+      or (p.packable == false and "" or "    <IsPackable>true</IsPackable>\n")
+    local sdk = p.web and "Microsoft.NET.Sdk.Web" or "Microsoft.NET.Sdk"
     fs.write(dir .. "/" .. p.name .. ".csproj",
-      "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n" .. props .. "  </PropertyGroup>\n</Project>\n")
+      "<Project Sdk=\"" .. sdk .. "\">\n  <PropertyGroup>\n" .. props .. "  </PropertyGroup>\n</Project>\n")
     if p.built ~= false then shell.run({ "mkdir", "-p", dir .. "/bin/Release" }, { check = true }) end
   end
 
@@ -189,6 +204,77 @@ prova.test("with nothing packable, every non-test project is taken", {
   local packs = calls_of(r, "pack")
   t:expect(#packs):equals(1)
   t:expect(packs[1]):contains("/Acme/Acme.csproj")
+end)
+
+prova.test("the fallback skips a project MSBuild won't pack", {
+  covers = { D .. "falls-back-to-non-test", D .. "skips-unpackable" },
+}, function(t)
+  -- Nothing marked packable, so the fallback runs; the web SDK project in it has no package.
+  local w = world(t, {
+    { name = "Acme", packable = false },
+    { name = "Acme.Server", web = true, packable = false },
+  })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  local packs = calls_of(r, "pack")
+  t:expect(#packs, "only the library is packed"):equals(1)
+  t:expect(packs[1]):contains("/Acme/Acme.csproj")
+  t:expect(r.log):contains("Skipping")
+end)
+
+prova.test("a fallback with only web SDK projects publishes nothing and passes", {
+  covers = { D .. "falls-back-to-non-test", D .. "skips-unpackable", D .. "nothing-to-publish-fails" },
+}, function(t)
+  local w = world(t, {
+    { name = "Acme.Server", web = true, packable = false },
+    { name = "Acme.Server.Tests", packable = false },
+  })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  t:expect(#calls_of(r, "pack")):equals(0)
+  t:expect(r.out["published-count"]):equals("0")
+end)
+
+prova.test("discovery skips a project MSBuild won't pack, and publishes the rest", {
+  covers = { D .. "skips-unpackable" },
+}, function(t)
+  -- The a1p-apps shape: a web SDK *.Server project that declares a PackageId, beside libraries.
+  local w = world(t, {
+    { name = "Acme.Server", web = true, package_id = "Acme.Server" },
+    { name = "Acme.Client", package_id = "Acme.Client" },
+    { name = "Acme.Api", web = true }, -- a web project that opts in with IsPackable true
+  })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  local packs = table.concat(calls_of(r, "pack"), "\n")
+  t:expect(packs):contains("Acme.Client.csproj")
+  t:expect(packs):contains("Acme.Api.csproj")
+  t:expect(packs, "the web project with no IsPackable is never packed"):never():contains("Acme.Server.csproj")
+  t:expect(r.log):contains("Skipping " .. w.path("Acme.Server") .. ": MSBuild evaluates IsPackable as false")
+  t:expect(r.out["published-count"]):equals("2")
+end)
+
+prova.test("when every discovered project is unpackable, nothing is published and the run passes", {
+  covers = { D .. "skips-unpackable" },
+}, function(t)
+  local w = world(t, {
+    { name = "Acme.Server", web = true, package_id = "Acme.Server" },
+    { name = "Acme.Domain", packable = false },
+  })
+  local r = w.publish()
+  t:expect(r.code, r.log):equals(0)
+  t:expect(#calls_of(r, "pack"), "no fallback to projects nobody marked"):equals(0)
+  t:expect(r.out["published-count"]):equals("0")
+end)
+
+prova.test("a failed IsPackable query leaves the project in, and an empty pack still fails", {
+  covers = { D .. "skips-unpackable", D .. "pack-failure-fails" },
+}, function(t)
+  local w = world(t, { { name = "Acme.Server", web = true, package_id = "Acme.Server" } })
+  local r = w.publish({ FAKE_MSBUILD_FAIL = "1", FAKE_PACK_EMPTY = "Acme.Server" })
+  t:expect(#calls_of(r, "pack")):equals(1)
+  t:expect(r.code, r.log):equals(1)
+  t:expect(r.log):contains("produced no package")
 end)
 
 prova.test("nothing to publish fails the run", {
@@ -427,7 +513,10 @@ prova.test("a dry run packs and pushes nothing, and logs what it would run", {
   local w = world(t, { { name = "Acme" } })
   local r = w.publish({ INPUT_DRY_RUN = "true", INPUT_REPOSITORIES = "github", INPUT_PACKAGE_VERSION = "9.9.9" })
   t:expect(r.code, r.log):equals(0)
-  t:expect(#r.calls, "the fake dotnet was never called"):equals(0)
+  -- Discovery's read-only IsPackable query may run; nothing is packed or pushed.
+  t:expect(#calls_of(r, "pack"), "nothing packed"):equals(0)
+  t:expect(#calls_of(r, "nuget"), "nothing pushed"):equals(0)
+  for _, c in ipairs(r.calls) do t:expect(c, "only the IsPackable query ran"):matches("^msbuild .*%-getProperty:IsPackable") end
   t:expect(r.log):contains("DRY RUN: would run: dotnet pack")
   t:expect(r.log):contains("DRY RUN: would run: dotnet nuget push")
   t:expect(r.out["published-packages"]):equals("Acme.9.9.9.nupkg@github")

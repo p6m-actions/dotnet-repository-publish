@@ -10,7 +10,7 @@ A GitHub Action that packages and publishes .NET libraries to configured NuGet r
 
 - **Multi-project support**: Automatically discovers packable projects or accepts specific project paths
 - **Multiple repository publishing**: Publishes to one or more configured NuGet repositories
-- **Smart project discovery**: Identifies packable projects based on `IsPackable` or `PackageId` properties
+- **Smart project discovery**: Identifies packable projects based on `IsPackable` or `PackageId` properties, and skips with a warning any project that MSBuild evaluates as `IsPackable` false, such as a web SDK project
 - **Version management**: Supports custom package versioning or uses project-defined versions
 - **Symbol package support**: Optionally includes symbol packages (.snupkg) for debugging
 - **Dry run capability**: Test publishing workflow without actually publishing packages
@@ -187,6 +187,7 @@ Publish packages with symbol packages for debugging:
 1. **Repository Authentication**: Use `dotnet-repository-login` action first to configure authentication
 2. **Built Solution**: Ensure your solution is built before running this action
 3. **Packable Projects**: Projects must have packaging metadata (PackageId, Version, etc.) or be explicitly marked as packable
+4. **.NET SDK 8.0.100 or later**: discovery asks MSBuild for each project's evaluated `IsPackable` with `dotnet msbuild -getProperty`, which needs 8.0.100. If the query fails on an older SDK, the project stays in, as it did before this check.
 
 ## Project Configuration
 
@@ -200,6 +201,13 @@ For projects to be automatically discovered, they should have one of the followi
   <Authors>Your Name</Authors>
 </PropertyGroup>
 ```
+
+Discovery then asks MSBuild whether it would pack the project. A project it evaluates as `IsPackable`
+false is skipped with a warning (`⚠ Skipping …: MSBuild evaluates IsPackable as false`) and isn't
+published. A web SDK project (`Microsoft.NET.Sdk.Web`, such as an ASP.NET Core `*.Server` project)
+is `IsPackable` false by default, even when it declares a `PackageId`. To publish one, set
+`<IsPackable>true</IsPackable>` in it. The same skip happens when `Directory.Build.props` sets
+`IsPackable` to false. Projects you name in `projects` aren't checked.
 
 Or use a `Directory.Build.props` file in your solution root:
 
