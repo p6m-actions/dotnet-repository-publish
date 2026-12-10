@@ -17,8 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # prova-rs/run-action v1.0.52, pinned to its commit.
-      - uses: prova-rs/run-action@6681aec3bea505a09a746ae7f8cd8b4359a91e37
+      # prova-rs/run-action v1.0.59 (Prova v0.30.24), pinned to its commit.
+      - uses: prova-rs/run-action@6ebf6901cdee6b5a17402893b618dfc7a4fc27b7
         with:
           profile: ci
           # The suite declares no packages, so there is nothing to cache.
